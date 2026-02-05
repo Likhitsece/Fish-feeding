@@ -1,0 +1,300 @@
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <Servo.h>
+
+// ---------------- Pin definitions ----------------
+#define TRIG_PIN D1
+#define ECHO_PIN D2
+#define SERVO_PIN D3
+#define PH_PIN A0
+
+// ---------------- Wi-Fi credentials ----------------
+const char* ssid = "SLK";
+const char* password = "123456789";
+
+// ---------------- Global variables ----------------
+Servo myServo;
+ESP8266WebServer server(80);
+WiFiClient client;
+
+float distance = 0;
+float phValue = 0;
+int currentAngle = 0;
+String waterQualityStatus = "Checking";
+
+// ---------------- ThingSpeak parameters ----------------
+const char* serverThingSpeak = "api.thingspeak.com";
+const char* thingSpeakApiKey = "XLHZAZNJM82L7RFC";
+unsigned long lastThingSpeakUpdate = 0;
+const unsigned long thingSpeakUpdateInterval = 20000;
+
+// ---------------- pH calibration settings ----------------
+const float VREF = 3.3;
+const int SAMPLES_PER_READ = 10;
+#define OFFSET 0.00
+
+// ---------------- Function Prototypes ----------------
+float getDistance();
+float readPh();
+void handleRoot();
+void handleData();
+void sendToThingSpeak();
+
+void setup() {
+  Serial.begin(9600);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  myServo.attach(SERVO_PIN);
+  myServo.write(0);
+
+  Serial.println("Connecting to WiFi...");
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi connected!");
+  Serial.print("IP Address: ");
+  Serial.println(WiFi.localIP());
+
+  server.on("/", handleRoot);
+  server.on("/data", handleData);
+  server.begin();
+  Serial.println("Web server started.");
+}
+
+// ---------------- Distance Function ----------------
+float getDistance() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  unsigned long duration = pulseIn(ECHO_PIN, HIGH, 30000);
+  if (duration == 0) return -1;
+  return duration * 0.034 / 2;
+}
+
+// ---------------- pH Function ----------------
+float readPh() {
+  int analog_sum = 0;
+  for (int i = 0; i < SAMPLES_PER_READ; i++) {
+    analog_sum += analogRead(PH_PIN);
+    delay(10);
+  }
+  float avg_analog = analog_sum / (float)SAMPLES_PER_READ;
+  float voltage = avg_analog * VREF / 1024.0;
+  return 7.0 + ((VREF / 2.0) - voltage) / 0.18 + OFFSET;
+}
+
+// ---------------- HTML Dashboard ----------------
+void handleRoot() {
+  String html = R"rawliteral(
+  <!DOCTYPE html>
+  <html>
+  <head>
+    <title>Smart Aquaculture Monitor</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+      body { font-family: Arial; background: #eef2f3; text-align: center; }
+      h1 { color: #0066cc; }
+      .container { display: flex; flex-wrap: wrap; justify-content: center; }
+      .card {
+        background: white; padding: 15px; margin: 10px;
+        border-radius: 10px; width: 400px;
+        box-shadow: 0 0 10px rgba(0,0,0,0.2);
+      }
+      canvas { width: 100% !important; height: 250px !important; }
+      .data { font-size: 18px; margin-top: 10px; }
+      .log-entry { margin-bottom: 5px; border-bottom: 1px dashed #ccc; padding-bottom: 5px; }
+    </style>
+  </head>
+  <body>
+    <h1>Aquaculture System</h1>
+    <div class="container">
+      <div class="card">
+        <h3>Ultrasonic Distance (cm)</h3>
+        <canvas id="distanceChart"></canvas>
+        <p class="data">Current: <span id="distanceValue">0</span> cm</p>
+      </div>
+      <div class="card">
+        <h3>pH Value</h3>
+        <canvas id="phChart"></canvas>
+        <p class="data">Current: <span id="phValue">0</span></p>
+        <p>Water Quality: <b><span id="qualityValue">Checking...</span></b></p>
+      </div>
+      <div class="card">
+        <h3>Servo Angle (°)</h3>
+        <canvas id="servoChart"></canvas>
+        <p class="data">Angle: <span id="angleValue">0</span>°</p>
+      </div>
+    </div>
+
+    <!-- ----------- LOG DISPLAY AREA ----------- -->
+    <div style="margin: 30px auto; width: 80%; text-align: left;">
+      <h3> Activity Log</h3>
+      <div id="logContainer" style="
+          background: white;
+          padding: 15px;
+          border-radius: 10px;
+          box-shadow: 0 0 10px rgba(0,0,0,0.2);
+          height: 200px;
+          overflow-y: auto;
+          font-family: monospace;
+          font-size: 15px;">
+        <p style="color: gray;"> rotations ...</p>
+      </div>
+    </div>
+
+    <script>
+      let distanceData = [], phData = [], servoData = [];
+      let labels = [];
+      const maxPoints = 20;
+      let lastAngle = 0; // track last servo angle
+
+      const ctx1 = document.getElementById('distanceChart').getContext('2d');
+      const ctx2 = document.getElementById('phChart').getContext('2d');
+      const ctx3 = document.getElementById('servoChart').getContext('2d');
+
+      const distanceChart = new Chart(ctx1, {
+        type: 'line',
+        data: { labels, datasets: [{ label: 'Distance (cm)', borderColor: '#007bff', data: [] }] },
+        options: { scales: { y: { beginAtZero: true } } }
+      });
+
+      const phChart = new Chart(ctx2, {
+        type: 'line',
+        data: { labels, datasets: [{ label: 'pH', borderColor: '#28a745', data: [] }] },
+        options: { scales: { y: { beginAtZero: true, suggestedMax: 14 } } }
+      });
+
+      const servoChart = new Chart(ctx3, {
+        type: 'line',
+        data: { labels, datasets: [{ label: 'Servo Angle (°)', borderColor: '#ff6600', data: [] }] },
+        options: { scales: { y: { beginAtZero: true, suggestedMax: 180 } } }
+      });
+
+      function updateCharts(data) {
+        const now = new Date().toLocaleTimeString();
+        if (labels.length > maxPoints) {
+          labels.shift();
+          distanceData.shift();
+          phData.shift();
+          servoData.shift();
+        }
+        labels.push(now);
+        distanceData.push(data.distance);
+        phData.push(data.ph);
+        servoData.push(data.angle);
+
+        distanceChart.data.labels = phChart.data.labels = servoChart.data.labels = labels;
+        distanceChart.data.datasets[0].data = distanceData;
+        phChart.data.datasets[0].data = phData;
+        servoChart.data.datasets[0].data = servoData;
+
+        distanceChart.update();
+        phChart.update();
+        servoChart.update();
+
+        document.getElementById('distanceValue').textContent = data.distance.toFixed(2);
+        document.getElementById('phValue').textContent = data.ph.toFixed(2);
+        document.getElementById('angleValue').textContent = data.angle;
+        document.getElementById('qualityValue').textContent = data.waterQuality;
+
+        // ----------- NEW FEATURE: Add log entry when servo rotates -----------
+        if (data.angle !== lastAngle) {
+          addLogEntry(now, data.distance, data.ph, data.waterQuality, data.angle);
+          lastAngle = data.angle;
+        }
+      }
+
+      // Function to append log entry
+      function addLogEntry(time, distance, ph, quality, angle) {
+        const logContainer = document.getElementById("logContainer");
+        const entry = document.createElement("div");
+        entry.classList.add("log-entry");
+        entry.innerHTML = `<b>${time}</b>  Distance: ${distance.toFixed(2)} cm | pH: ${ph.toFixed(2)} | Quality: ${quality} | Servo: ${angle}°`;
+        logContainer.prepend(entry); // newest first
+      }
+
+      function fetchData() {
+        fetch('/data')
+          .then(response => response.json())
+          .then(data => updateCharts(data))
+          .catch(err => console.error('Error:', err));
+      }
+
+      setInterval(fetchData, 1000);
+    </script>
+  </body>
+  </html>
+  )rawliteral";
+
+  server.send(200, "text/html", html);
+}
+
+// ---------------- Handle /data endpoint ----------------
+void handleData() {
+  distance = getDistance();
+  phValue = readPh();
+
+  // Water quality decision
+  if (phValue >= 6.5 && phValue <= 8.5) waterQualityStatus = "Good";
+  else waterQualityStatus = "Poor";
+
+  if (distance > 0) {
+    if (distance < 10) {
+      myServo.write(90);
+      currentAngle = 90;
+    } else {
+      myServo.write(0);
+      currentAngle = 0;
+    }
+  } else {
+    myServo.write(0);
+    currentAngle = 0;
+  }
+
+  String json = "{\"distance\": " + String(distance, 2) +
+                ", \"ph\": " + String(phValue, 2) +
+                ", \"angle\": " + String(currentAngle) +
+                ", \"waterQuality\": \"" + waterQualityStatus + "\"}";
+  server.send(200, "application/json", json);
+}
+
+// ---------------- Send to ThingSpeak ----------------
+void sendToThingSpeak() {
+  if ((millis() - lastThingSpeakUpdate) > thingSpeakUpdateInterval) {
+    if (client.connect(serverThingSpeak, 80)) {
+      String postStr = "api_key=" + String(thingSpeakApiKey);
+      postStr += "&field1=" + String(distance);
+      postStr += "&field2=" + String(currentAngle);
+      postStr += "&field3=" + String(phValue);
+      postStr += "\r\n\r\n";
+
+      client.print("POST /update HTTP/1.1\n");
+      client.print("Host: api.thingspeak.com\n");
+      client.print("Connection: close\n");
+      client.print("Content-Type: application/x-www-form-urlencoded\n");
+      client.print("Content-Length: ");
+      client.print(postStr.length());
+      client.print("\n\n");
+      client.print(postStr);
+
+      Serial.println("Data sent to ThingSpeak:");
+      Serial.println(postStr);
+      client.stop();
+      lastThingSpeakUpdate = millis();
+    } else {
+      Serial.println("Failed to connect to ThingSpeak");
+    }
+  }
+}
+
+// ---------------- Main loop ----------------
+void loop() {
+  server.handleClient();
+  sendToThingSpeak();
+  delay(100);
+}
